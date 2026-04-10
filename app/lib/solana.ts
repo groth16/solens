@@ -17,8 +17,39 @@ export async function getSOLBalance(walletAddress: string) {
   return { sol, lamports };
 }
 
+// Reverse lookup: mint address → symbol
+const KNOWN_SYMBOLS: Record<string, string> = {
+  So11111111111111111111111111111111111111112: "SOL",
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: "USDC",
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: "USDT",
+  DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263: "BONK",
+  JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN: "JUP",
+  "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R": "RAY",
+  HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3: "PYTH",
+  EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm: "WIF",
+  jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL: "JTO",
+  rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof: "RNDR",
+};
+
+async function resolveSymbol(mint: string): Promise<string | null> {
+  if (KNOWN_SYMBOLS[mint]) return KNOWN_SYMBOLS[mint];
+
+  // Fallback: look up via Jupiter token search API
+  try {
+    const res = await fetch(`https://api.jup.ag/tokens/v2/token/${mint}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.symbol) return data.symbol;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 interface TokenInfo {
   mint: string;
+  symbol: string | null;
   amount: number;
   decimals: number;
   address: string;
@@ -31,7 +62,7 @@ async function fetchTokensForProgram(
 ): Promise<TokenInfo[]> {
   try {
     const result = await connection.getParsedTokenAccountsByOwner(owner, { programId });
-    return result.value
+    const nonZero = result.value
       .map((account) => {
         const info = account.account.data.parsed.info;
         return {
@@ -42,6 +73,16 @@ async function fetchTokensForProgram(
         };
       })
       .filter((t) => t.amount > 0);
+
+    // Resolve symbols for all tokens
+    const tokens: TokenInfo[] = await Promise.all(
+      nonZero.map(async (t) => ({
+        ...t,
+        symbol: await resolveSymbol(t.mint),
+      }))
+    );
+
+    return tokens;
   } catch (e) {
     console.error(`[solana] Token fetch failed for program ${programId.toBase58()}:`, e);
     return [];

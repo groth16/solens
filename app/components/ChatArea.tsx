@@ -9,7 +9,7 @@ interface Message {
   id: string;
   role: "user" | "assistant";
   content: string;
-  action?: SwapAction;
+  action?: MessageAction;
 }
 
 interface SwapAction {
@@ -23,13 +23,37 @@ interface SwapAction {
   cancelled?: boolean;
 }
 
+interface AddLiquidityAction {
+  type: "addLiquidity";
+  transactions: string[];
+  poolAddress: string;
+  positionAddress: string;
+  poolName: string;
+  amountX: number;
+  amountY: number;
+  tokenXSymbol: string;
+  tokenYSymbol: string;
+  cancelled?: boolean;
+}
+
+interface RemoveLiquidityAction {
+  type: "removeLiquidity";
+  transactions: string[];
+  poolAddress: string;
+  positionAddress: string;
+  cancelled?: boolean;
+}
+
+type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction;
+
 const suggestedPrompts = [
   "What is my wallet address?",
   "Show my SOL balance",
   "Show all my token holdings",
   "What's the price of SOL?",
   "Swap 0.1 SOL for USDC",
-  "What are the top DeFi protocols on Solana?",
+  "Search Meteora pools for SOL-USDC",
+  "Show my Meteora LP positions",
 ];
 
 export default function ChatArea() {
@@ -39,7 +63,8 @@ export default function ChatArea() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const [swapPending, setSwapPending] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Solana wallet from Privy's Solana-specific hook
@@ -70,9 +95,9 @@ export default function ChatArea() {
 
   const handleSwapConfirm = useCallback(
     async (msg: Message) => {
-      if (!msg.action || !solanaSignerWallet) return;
+      if (!msg.action || msg.action.type !== "swap" || !solanaSignerWallet) return;
 
-      setSwapPending(msg.id);
+      setActionPending(msg.id);
 
       try {
         // Deserialize the transaction
@@ -124,26 +149,93 @@ export default function ChatArea() {
           },
         ]);
       } finally {
-        setSwapPending(null);
+        setActionPending(null);
       }
     },
     [solanaSignerWallet, signTransaction]
   );
 
-  const handleSwapCancel = useCallback((msgId: string) => {
+  const handleLiquidityConfirm = useCallback(
+    async (msg: Message) => {
+      if (!msg.action || !solanaSignerWallet) return;
+      if (msg.action.type !== "addLiquidity" && msg.action.type !== "removeLiquidity") return;
+
+      setActionPending(msg.id);
+      const actionType = msg.action.type === "addLiquidity" ? "Liquidity deposit" : "Liquidity removal";
+
+      try {
+        const signedTxs: string[] = [];
+
+        for (const txBase64 of msg.action.transactions) {
+          // Deserialize each transaction
+          const txBytes = Uint8Array.from(atob(txBase64), (c) =>
+            c.charCodeAt(0)
+          );
+
+          // Sign with Privy wallet
+          const { signedTransaction } = await signTransaction({
+            transaction: txBytes,
+            wallet: solanaSignerWallet,
+          });
+
+          // Encode signed transaction
+          const signedBase64 = btoa(
+            String.fromCharCode(...signedTransaction)
+          );
+          signedTxs.push(signedBase64);
+        }
+
+        // Execute via Meteora execute API
+        const res = await fetch("/api/meteora/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signedTransactions: signedTxs }),
+        });
+
+        const result = await res.json();
+
+        const statusMsg: Message = {
+          id: Date.now().toString(),
+          role: "assistant",
+          content:
+            result.status === "Success"
+              ? `${actionType} successful! [View on Solscan](https://solscan.io/tx/${result.signatures[0]})`
+              : `${actionType} failed: ${result.error || result.status}`,
+        };
+
+        setMessages((prev) => [...prev, statusMsg]);
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : `${actionType} signing failed`;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: `${actionType} cancelled or failed: ${errMsg}`,
+          },
+        ]);
+      } finally {
+        setActionPending(null);
+      }
+    },
+    [solanaSignerWallet, signTransaction]
+  );
+
+  const handleActionCancel = useCallback((msgId: string, actionType: string) => {
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msgId && m.action
-          ? { ...m, action: { ...m.action, cancelled: true } }
+          ? { ...m, action: { ...m.action, cancelled: true } as MessageAction }
           : m
       )
     );
+    const label = actionType === "swap" ? "Swap" : "Liquidity operation";
     setMessages((prev) => [
       ...prev,
       {
         id: Date.now().toString(),
         role: "assistant",
-        content: "Swap cancelled.",
+        content: `${label} cancelled.`,
       },
     ]);
   }, []);
@@ -225,10 +317,27 @@ export default function ChatArea() {
         ) : (
           <div className="flex items-center gap-3">
             {solanaWalletAddress && (
-              <span className="text-xs text-zinc-500 font-mono">
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(solanaWalletAddress);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 2000);
+                }}
+                className="flex items-center gap-1.5 text-xs text-zinc-500 hover:text-zinc-300 font-mono transition-colors"
+                title="Copy address"
+              >
                 {solanaWalletAddress.slice(0, 4)}...
                 {solanaWalletAddress.slice(-4)}
-              </span>
+                {copied ? (
+                  <svg className="w-3.5 h-3.5 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                ) : (
+                  <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                  </svg>
+                )}
+              </button>
             )}
             <div className="w-2 h-2 rounded-full bg-green-500" />
           </div>
@@ -294,16 +403,58 @@ export default function ChatArea() {
                   <div className="flex items-center gap-2 mt-2">
                     <button
                       onClick={() => handleSwapConfirm(msg)}
-                      disabled={swapPending === msg.id}
+                      disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-green-600 hover:bg-green-500 disabled:bg-green-800 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
-                      {swapPending === msg.id
+                      {actionPending === msg.id
                         ? "Signing..."
                         : `Confirm: ${msg.action.amount} ${msg.action.inputToken}${msg.action.estimatedOutput ? ` → ~${msg.action.estimatedOutput} ${msg.action.outputToken}` : ` → ${msg.action.outputToken}`}`}
                     </button>
                     <button
-                      onClick={() => handleSwapCancel(msg.id)}
-                      disabled={swapPending === msg.id}
+                      onClick={() => handleActionCancel(msg.id, "swap")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Add Liquidity confirmation buttons */}
+                {msg.action?.type === "addLiquidity" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleLiquidityConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Add Liquidity: ${Number(msg.action.amountX).toPrecision(6)} ${msg.action.tokenXSymbol} + ${Number(msg.action.amountY).toPrecision(6)} ${msg.action.tokenYSymbol}`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "addLiquidity")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Remove Liquidity confirmation buttons */}
+                {msg.action?.type === "removeLiquidity" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleLiquidityConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-orange-600 hover:bg-orange-500 disabled:bg-orange-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : "Confirm: Remove Liquidity"}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "removeLiquidity")}
+                      disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
                       Cancel
