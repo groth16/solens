@@ -65,7 +65,36 @@ interface ClaimFeesAction {
   cancelled?: boolean;
 }
 
-type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction | LaunchTokenAction | ClaimFeesAction;
+interface PredictionOrderAction {
+  type: "predictionOrder";
+  transaction: string; // base64
+  marketId: string;
+  side: "YES" | "NO";
+  amountUsd: number;
+  contracts: string;
+  orderPubkey: string;
+  marketTitle: string;
+  cancelled?: boolean;
+}
+
+interface SellPredictionAction {
+  type: "sellPrediction";
+  transaction: string; // base64
+  positionPubkey: string;
+  marketTitle: string;
+  cancelled?: boolean;
+}
+
+interface ClaimPredictionAction {
+  type: "claimPrediction";
+  transaction: string; // base64
+  positionPubkey: string;
+  payoutUsd: string;
+  marketTitle: string;
+  cancelled?: boolean;
+}
+
+type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction | LaunchTokenAction | ClaimFeesAction | PredictionOrderAction | SellPredictionAction | ClaimPredictionAction;
 
 const suggestedPrompts = [
   "What is my wallet address?",
@@ -74,8 +103,8 @@ const suggestedPrompts = [
   "What's the price of SOL?",
   "Swap 0.1 SOL for USDC",
   "Search Meteora pools for SOL-USDC",
-  "Show my Meteora LP positions",
-  "Show my claimable fees from Bags",
+  "Show trending crypto prediction markets",
+  "Show my prediction market positions",
 ];
 
 export default function ChatArea() {
@@ -418,6 +447,132 @@ export default function ChatArea() {
     [solanaSignerWallet, signTransaction]
   );
 
+  const handlePredictionConfirm = useCallback(
+    async (msg: Message) => {
+      if (!msg.action || !solanaSignerWallet) return;
+      const type = msg.action.type;
+      if (type !== "predictionOrder" && type !== "sellPrediction" && type !== "claimPrediction") return;
+
+      setActionPending(msg.id);
+
+      const actionLabels: Record<string, string> = {
+        predictionOrder: "Prediction order",
+        sellPrediction: "Position sell",
+        claimPrediction: "Payout claim",
+      };
+      const actionType = actionLabels[type];
+
+      try {
+        // Prediction API returns base64-encoded transactions
+        const txBytes = Uint8Array.from(atob(msg.action.transaction), (c) =>
+          c.charCodeAt(0)
+        );
+
+        // Sign with Privy wallet
+        const { signedTransaction } = await signTransaction({
+          transaction: txBytes,
+          wallet: solanaSignerWallet,
+        });
+
+        // Encode signed transaction as base64
+        const signedBase64 = btoa(
+          String.fromCharCode(...signedTransaction)
+        );
+
+        // Execute via Meteora execute API (reuse it — it just sends raw txs)
+        const res = await fetch("/api/meteora/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signedTransactions: [signedBase64] }),
+        });
+
+        const result = await res.json();
+
+        if (result.status !== "Success") {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now().toString(),
+              role: "assistant",
+              content: `${actionType} failed: ${result.error || result.status}`,
+            },
+          ]);
+          return;
+        }
+
+        const txLink = `[View on Solscan](https://solscan.io/tx/${result.signatures[0]})`;
+
+        // For buy orders, poll the keeper to check if it actually fills
+        if (type === "predictionOrder") {
+          const action = msg.action as PredictionOrderAction;
+
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now().toString(),
+              role: "assistant",
+              content: `Order submitted on-chain! Waiting for keeper to fill your ${action.side} order on "${action.marketTitle}"...`,
+            },
+          ]);
+
+          // Poll order status
+          const statusRes = await fetch("/api/prediction/status", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ orderPubkey: action.orderPubkey }),
+          });
+          const orderStatus = await statusRes.json();
+
+          const fillMsg: Message = {
+            id: (Date.now() + 1).toString(),
+            role: "assistant",
+            content:
+              orderStatus.status === "filled"
+                ? `Order filled! Bought ${action.contracts} ${action.side} contracts on "${action.marketTitle}" for $${action.amountUsd.toFixed(2)}. ${txLink}`
+                : orderStatus.status === "failed"
+                ? `Order failed to fill. The keeper could not match your order. Your USDC has been returned. ${txLink}`
+                : `Order is still being processed. Check your positions in a minute. ${txLink}`,
+          };
+
+          setMessages((prev) => [...prev, fillMsg]);
+          return;
+        }
+
+        // For sell/claim, the tx itself is the action
+        let successDetail = "";
+        if (type === "sellPrediction") {
+          const action = msg.action as SellPredictionAction;
+          successDetail = `Sold position in "${action.marketTitle}"`;
+        } else if (type === "claimPrediction") {
+          const action = msg.action as ClaimPredictionAction;
+          successDetail = `Claimed $${action.payoutUsd} from "${action.marketTitle}"`;
+        }
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: `${actionType} successful! ${successDetail}. ${txLink}`,
+          },
+        ]);
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : `${actionType} signing failed`;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: `${actionType} cancelled or failed: ${errMsg}`,
+          },
+        ]);
+      } finally {
+        setActionPending(null);
+      }
+    },
+    [solanaSignerWallet, signTransaction]
+  );
+
   const handleActionCancel = useCallback((msgId: string, actionType: string) => {
     setMessages((prev) =>
       prev.map((m) =>
@@ -432,6 +587,9 @@ export default function ChatArea() {
       removeLiquidity: "Liquidity removal",
       launchToken: "Token launch",
       claimFees: "Fee claim",
+      predictionOrder: "Prediction order",
+      sellPrediction: "Position sell",
+      claimPrediction: "Payout claim",
     };
     const label = labels[actionType] || "Operation";
     setMessages((prev) => [
@@ -701,6 +859,69 @@ export default function ChatArea() {
                     </button>
                     <button
                       onClick={() => handleActionCancel(msg.id, "claimFees")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Prediction Order confirmation buttons */}
+                {msg.action?.type === "predictionOrder" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handlePredictionConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Bet $${msg.action.amountUsd.toFixed(2)} ${msg.action.side} on "${msg.action.marketTitle}"`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "predictionOrder")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Sell Prediction confirmation buttons */}
+                {msg.action?.type === "sellPrediction" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handlePredictionConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-rose-600 hover:bg-rose-500 disabled:bg-rose-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Sell Position: "${msg.action.marketTitle}"`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "sellPrediction")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Claim Prediction Payout confirmation buttons */}
+                {msg.action?.type === "claimPrediction" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handlePredictionConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-teal-600 hover:bg-teal-500 disabled:bg-teal-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Claim $${msg.action.payoutUsd} Winnings`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "claimPrediction")}
                       disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >

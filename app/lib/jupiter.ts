@@ -13,6 +13,7 @@ const KNOWN_MINTS: Record<string, string> = {
   WIF: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
   JTO: "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL",
   RNDR: "rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof",
+  JUPUSD: "JuprjznTrTSp2UFa3ZBUFgwdAmtZCq4MQCwysN55USD",
 };
 
 async function jupiterFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -72,6 +73,7 @@ export async function getTokenPrices(mints: string[]): Promise<TokenPrice[]> {
   }>(`/price/v3?ids=${encodeURIComponent(ids)}`);
 
   const results: TokenPrice[] = [];
+  if (!data?.data) return results;
   for (const mint of mints) {
     const info = data.data[mint];
     if (info) {
@@ -163,6 +165,7 @@ const KNOWN_DECIMALS: Record<string, number> = {
   Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 6,
   DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263: 5,
   JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN: 6,
+  JuprjznTrTSp2UFa3ZBUFgwdAmtZCq4MQCwysN55USD: 6,
 };
 
 export function getDecimals(mint: string): number {

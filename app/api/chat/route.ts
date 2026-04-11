@@ -18,6 +18,16 @@ import {
   createFeeShareConfig,
   createLaunchTransaction,
 } from "@/app/lib/bags";
+import {
+  searchEvents as searchPredictionEvents,
+  listEvents as listPredictionEvents,
+  getMarket as getPredictionMarket,
+  createOrder as createPredictionOrder,
+  getPositions as getPredictionPositions,
+  closePosition as closePredictionPosition,
+  claimPayout as claimPredictionPayout,
+  microUsdToDisplay,
+} from "@/app/lib/prediction";
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -33,6 +43,7 @@ You can help users with:
 4. Launching new tokens on Bags.fm - use launch_token tool
 5. Checking token info (creators, lifetime fees) - use get_bags_token_info tool
 6. Checking and claiming fees from Bags token launches - use get_claimable_fees and claim_fees tools
+7. Prediction markets via Jupiter - search events, place bets on outcomes, view positions, sell positions, claim winnings
 
 When showing a swap quote, clearly display:
 - What they're swapping (amount + token)
@@ -55,6 +66,19 @@ When helping with Bags token launches:
 - For token info, use get_bags_token_info with the token mint address to see creators and lifetime fees
 - For claimable fees, use get_claimable_fees to see unclaimed revenue from token launches
 - For claiming, use claim_fees which builds claim transactions for the user to sign
+
+When helping with prediction markets:
+- Use search_prediction_events to find events by keyword or browse by category (crypto, sports, politics, esports, culture, economics, tech)
+- Show event titles, market prices (YES/NO), and implied probabilities
+- CRITICAL: Each market has a unique marketId (e.g. "POLY-1928733-0"). You MUST pass the EXACT marketId from the search results to buy_prediction. NEVER use event titles, numbers, or slugs as the marketId.
+- To place a bet: use buy_prediction with the exact marketId string, side (YES or NO), and amount in USD (minimum $1). Users need USDC to trade.
+- Use get_prediction_positions to see the user's open positions with P&L
+- Use sell_prediction to close/sell a position (sells all contracts)
+- Use claim_prediction to claim winnings from a settled market
+- Price = probability. 70¢ YES = 70% chance. If you buy YES at 70¢ and YES wins, profit is 30¢ per contract. Losing contracts expire worthless.
+- Each winning contract pays out exactly $1.00 with no claim fees.
+- When showing markets to users, always include the marketId so they can reference it.
+- AVOID short-lived markets (5-15 minute windows like "Bitcoin Up or Down - April 11, 1:35PM-1:40PM ET") — these often fail because the keeper can't fill them in time. Prefer longer-term markets (daily, weekly, monthly) for reliable fills.
 
 Always be helpful, accurate, and concise.`;
 
@@ -326,6 +350,104 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "search_prediction_events",
+      description:
+        "Searches for prediction market events on Jupiter. Returns events with their markets including marketId (like 'POLY-1928733-0'), prices, and probabilities. IMPORTANT: When the user wants to buy, you MUST use the exact marketId string from the results. Categories: crypto, sports, politics, esports, culture, economics, tech.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Search keyword (e.g. 'bitcoin', 'NBA', 'election'). If empty, browses by category.",
+          },
+          category: {
+            type: "string",
+            description: "Category filter: crypto, sports, politics, esports, culture, economics, tech. Used when browsing without a query.",
+          },
+          filter: {
+            type: "string",
+            description: "Status filter: 'new' (last 24h), 'live' (in progress), 'trending'. Optional.",
+          },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "buy_prediction",
+      description:
+        "Places a buy order on a prediction market. Buys YES or NO contracts on an event outcome. Returns a transaction for the user to sign. Users need USDC to trade. Amount is in USD (e.g. 2.0 = $2). Minimum $1. IMPORTANT: You must use the exact marketId from search results (e.g. 'POLY-1928733-0'), NOT the event title or number.",
+      parameters: {
+        type: "object",
+        properties: {
+          marketId: {
+            type: "string",
+            description: "The exact marketId string from search_prediction_events results (e.g. 'POLY-1928733-0'). Must be the real ID, not a title or number.",
+          },
+          side: {
+            type: "string",
+            enum: ["YES", "NO"],
+            description: "Which side to buy: YES or NO",
+          },
+          amountUsd: {
+            type: "number",
+            description: "Amount to spend in USD (e.g. 2.0 for $2.00). Minimum $1.00.",
+          },
+        },
+        required: ["marketId", "side", "amountUsd"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_prediction_positions",
+      description:
+        "Gets the user's open prediction market positions with P&L, contracts held, and market details. Use when the user asks about their bets or prediction positions.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "sell_prediction",
+      description:
+        "Sells/closes a prediction market position (sells all contracts). Returns a transaction for the user to sign. Use after get_prediction_positions to find positions to sell.",
+      parameters: {
+        type: "object",
+        properties: {
+          positionPubkey: {
+            type: "string",
+            description: "The position's public key (from get_prediction_positions results)",
+          },
+        },
+        required: ["positionPubkey"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "claim_prediction",
+      description:
+        "Claims the payout from a winning prediction market position. Each winning contract pays $1.00 with no fees. Use after get_prediction_positions shows a position with claimable=true.",
+      parameters: {
+        type: "object",
+        properties: {
+          positionPubkey: {
+            type: "string",
+            description: "The position's public key (from get_prediction_positions results, must have claimable=true)",
+          },
+        },
+        required: ["positionPubkey"],
+      },
+    },
+  },
 ];
 
 interface ChatMessage {
@@ -379,6 +501,29 @@ interface ChatResponse {
         type: "claimFees";
         transactions: string[]; // base58-encoded transactions to sign
         tokenMint: string;
+      }
+    | {
+        type: "predictionOrder";
+        transaction: string; // base64-encoded unsigned transaction
+        marketId: string;
+        side: "YES" | "NO";
+        amountUsd: number;
+        contracts: string;
+        orderPubkey: string;
+        marketTitle: string;
+      }
+    | {
+        type: "sellPrediction";
+        transaction: string; // base64-encoded unsigned transaction
+        positionPubkey: string;
+        marketTitle: string;
+      }
+    | {
+        type: "claimPrediction";
+        transaction: string; // base64-encoded unsigned transaction
+        positionPubkey: string;
+        payoutUsd: string;
+        marketTitle: string;
       };
 }
 
@@ -861,6 +1006,233 @@ export async function POST(request: NextRequest) {
                 };
               } catch (error) {
                 const msg = error instanceof Error ? error.message : "Claim fees failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "search_prediction_events": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { query, category, filter } = args;
+
+              try {
+                let events;
+                if (query && query.trim()) {
+                  const searchResult = await searchPredictionEvents(query, 10);
+                  events = searchResult.data;
+                } else {
+                  const listResult = await listPredictionEvents({
+                    category: category || "crypto",
+                    filter: filter || undefined,
+                    includeMarkets: true,
+                    end: 10,
+                  });
+                  events = listResult.data;
+                }
+
+                if (!events || events.length === 0) {
+                  result = { message: "No prediction events found for that search." };
+                } else {
+                  // Filter to only open markets that close > 30 min from now (short-lived markets fail)
+                  const nowSec = Math.floor(Date.now() / 1000);
+                  const MIN_TIME_LEFT = 30 * 60; // 30 minutes
+
+                  const mapped = events.map((e) => ({
+                    eventId: e.eventId,
+                    title: e.metadata.title,
+                    subtitle: e.metadata.subtitle,
+                    category: e.category,
+                    isLive: e.isLive,
+                    closeTime: e.metadata.closeTime,
+                    volume: microUsdToDisplay(e.volumeUsd),
+                    markets: (e.markets || [])
+                      .filter((m) => m.status === "open" && (m.closeTime - nowSec) > MIN_TIME_LEFT)
+                      .map((m) => ({
+                        marketId: m.marketId, // USE THIS EXACT ID for buy_prediction
+                        title: m.metadata?.title || m.title,
+                        status: m.status,
+                        yesPrice: m.pricing.buyYesPriceUsd
+                          ? `$${(m.pricing.buyYesPriceUsd / 1_000_000).toFixed(2)}`
+                          : "N/A",
+                        noPrice: m.pricing.buyNoPriceUsd
+                          ? `$${(m.pricing.buyNoPriceUsd / 1_000_000).toFixed(2)}`
+                          : "N/A",
+                        yesProbability: m.pricing.buyYesPriceUsd
+                          ? `${((m.pricing.buyYesPriceUsd / 1_000_000) * 100).toFixed(0)}%`
+                          : "N/A",
+                        noProbability: m.pricing.buyNoPriceUsd
+                          ? `${((m.pricing.buyNoPriceUsd / 1_000_000) * 100).toFixed(0)}%`
+                          : "N/A",
+                      })),
+                  })).filter((e) => e.markets.length > 0);
+
+                  if (mapped.length === 0) {
+                    result = { message: "No open prediction markets found. All matching markets are closed or expired." };
+                  } else {
+                    result = {
+                      events: mapped,
+                      _note: "IMPORTANT: Use the exact marketId string (e.g. POLY-1928733-0) when calling buy_prediction. Do NOT use event titles or numbers.",
+                    };
+                  }
+                }
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Event search failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "buy_prediction": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { marketId, side, amountUsd } = args;
+
+              try {
+                if (amountUsd < 1) {
+                  result = { error: "Minimum bet amount is $1.00" };
+                  break;
+                }
+
+                console.log("[prediction] Creating order:", { marketId, side, amountUsd });
+
+                // Get market details for display
+                const market = await getPredictionMarket(marketId);
+                console.log("[prediction] Market status:", market.status, "title:", market.metadata?.title || market.title);
+                if (market.status !== "open") {
+                  result = { error: `Market is ${market.status}, not open for trading.` };
+                  break;
+                }
+
+                const orderResponse = await createPredictionOrder({
+                  ownerPubkey: walletAddress,
+                  marketId,
+                  isYes: side.toUpperCase() === "YES",
+                  depositAmountUsd: amountUsd,
+                });
+
+                console.log("[prediction] Order created:", {
+                  orderPubkey: orderResponse.order.orderPubkey,
+                  contracts: orderResponse.order.contracts,
+                  cost: orderResponse.order.orderCostUsd,
+                  fee: orderResponse.order.estimatedTotalFeeUsd,
+                });
+
+                pendingAction = {
+                  type: "predictionOrder",
+                  transaction: orderResponse.transaction,
+                  marketId,
+                  side: side.toUpperCase() as "YES" | "NO",
+                  amountUsd,
+                  contracts: orderResponse.order.contracts,
+                  orderPubkey: orderResponse.order.orderPubkey,
+                  marketTitle: market.metadata?.title || market.title,
+                };
+
+                const price = side.toUpperCase() === "YES"
+                  ? market.pricing.buyYesPriceUsd
+                  : market.pricing.buyNoPriceUsd;
+                const priceDisplay = price ? `$${(price / 1_000_000).toFixed(2)}` : "market price";
+
+                result = {
+                  success: true,
+                  message: `Order prepared: Buy ${orderResponse.order.contracts} ${side.toUpperCase()} contracts on "${market.metadata.title}" for $${amountUsd.toFixed(2)} at ${priceDisplay}/contract. Please confirm the transaction.`,
+                  contracts: orderResponse.order.contracts,
+                  estimatedFee: microUsdToDisplay(orderResponse.order.estimatedTotalFeeUsd),
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Buy prediction failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "get_prediction_positions": {
+              try {
+                const positionsResult = await getPredictionPositions(walletAddress);
+                const positions = positionsResult.data;
+
+                if (!positions || positions.length === 0) {
+                  result = { message: "You have no prediction market positions." };
+                } else {
+                  result = {
+                    positions: positions.map((p) => ({
+                      positionPubkey: p.pubkey,
+                      market: p.marketMetadata.title,
+                      event: p.eventMetadata.title,
+                      side: p.isYes ? "YES" : "NO",
+                      contracts: p.contracts,
+                      avgPrice: `$${microUsdToDisplay(p.avgPriceUsd)}`,
+                      totalCost: `$${microUsdToDisplay(p.totalCostUsd)}`,
+                      currentValue: p.valueUsd ? `$${microUsdToDisplay(p.valueUsd)}` : "N/A",
+                      pnl: p.pnlUsd ? `$${microUsdToDisplay(p.pnlUsd)}` : "N/A",
+                      pnlPercent: p.pnlUsdPercent !== null ? `${p.pnlUsdPercent.toFixed(1)}%` : "N/A",
+                      payout: `$${microUsdToDisplay(p.payoutUsd)}`,
+                      claimable: p.claimable,
+                      claimed: p.claimed,
+                      marketStatus: p.marketMetadata.status,
+                      marketResult: p.marketMetadata.result || "pending",
+                    })),
+                  };
+                }
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Failed to fetch prediction positions";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "sell_prediction": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { positionPubkey } = args;
+
+              try {
+                const closeResponse = await closePredictionPosition(positionPubkey, walletAddress);
+
+                // Get position info for display
+                const positionsResult = await getPredictionPositions(walletAddress);
+                const position = positionsResult.data?.find((p) => p.pubkey === positionPubkey);
+                const marketTitle = position?.marketMetadata.title || "Unknown Market";
+
+                pendingAction = {
+                  type: "sellPrediction",
+                  transaction: closeResponse.transaction,
+                  positionPubkey,
+                  marketTitle,
+                };
+
+                result = {
+                  success: true,
+                  message: `Sell order prepared for position in "${marketTitle}". This will sell all contracts. Please confirm the transaction.`,
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Sell prediction failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "claim_prediction": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { positionPubkey } = args;
+
+              try {
+                const claimResponse = await claimPredictionPayout(positionPubkey, walletAddress);
+
+                const payoutDisplay = microUsdToDisplay(claimResponse.position.payoutAmountUsd);
+
+                pendingAction = {
+                  type: "claimPrediction",
+                  transaction: claimResponse.transaction,
+                  positionPubkey,
+                  payoutUsd: payoutDisplay,
+                  marketTitle: "Winning Position",
+                };
+
+                result = {
+                  success: true,
+                  message: `Claim transaction prepared! You'll receive $${payoutDisplay} from ${claimResponse.position.contracts} winning contracts. Please confirm the transaction.`,
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Claim payout failed";
                 result = { error: msg };
               }
               break;
