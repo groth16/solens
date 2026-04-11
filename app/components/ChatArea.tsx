@@ -44,7 +44,28 @@ interface RemoveLiquidityAction {
   cancelled?: boolean;
 }
 
-type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction;
+interface LaunchTokenAction {
+  type: "launchToken";
+  transactions: string[];
+  tokenName: string;
+  tokenSymbol: string;
+  tokenMint: string;
+  launchParams?: {
+    ipfs: string;
+    configKey: string;
+    initialBuyLamports: number;
+  };
+  cancelled?: boolean;
+}
+
+interface ClaimFeesAction {
+  type: "claimFees";
+  transactions: string[];
+  tokenMint: string;
+  cancelled?: boolean;
+}
+
+type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction | LaunchTokenAction | ClaimFeesAction;
 
 const suggestedPrompts = [
   "What is my wallet address?",
@@ -54,6 +75,7 @@ const suggestedPrompts = [
   "Swap 0.1 SOL for USDC",
   "Search Meteora pools for SOL-USDC",
   "Show my Meteora LP positions",
+  "Show my claimable fees from Bags",
 ];
 
 export default function ChatArea() {
@@ -66,6 +88,7 @@ export default function ChatArea() {
   const [actionPending, setActionPending] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Solana wallet from Privy's Solana-specific hook
   const solanaSignerWallet = solanaWallets[0] ?? null;
@@ -155,22 +178,56 @@ export default function ChatArea() {
     [solanaSignerWallet, signTransaction]
   );
 
-  const handleLiquidityConfirm = useCallback(
+  const handleMultiTxConfirm = useCallback(
     async (msg: Message) => {
       if (!msg.action || !solanaSignerWallet) return;
-      if (msg.action.type !== "addLiquidity" && msg.action.type !== "removeLiquidity") return;
+      const type = msg.action.type;
+      if (type !== "addLiquidity" && type !== "removeLiquidity" && type !== "launchToken" && type !== "claimFees") return;
 
       setActionPending(msg.id);
-      const actionType = msg.action.type === "addLiquidity" ? "Liquidity deposit" : "Liquidity removal";
+      const actionLabels: Record<string, string> = {
+        addLiquidity: "Liquidity deposit",
+        removeLiquidity: "Liquidity removal",
+        launchToken: "Token launch",
+        claimFees: "Fee claim",
+      };
+      const actionType = actionLabels[type];
 
       try {
         const signedTxs: string[] = [];
+        // Bags API returns base58, Meteora returns base64
+        const isBase58 = type === "launchToken" || type === "claimFees";
 
-        for (const txBase64 of msg.action.transactions) {
-          // Deserialize each transaction
-          const txBytes = Uint8Array.from(atob(txBase64), (c) =>
-            c.charCodeAt(0)
-          );
+        for (const txEncoded of msg.action.transactions) {
+          // Deserialize transaction based on encoding
+          let txBytes: Uint8Array;
+          if (isBase58) {
+            // Base58 decode using byte array arithmetic (no BigInt needed)
+            const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+            const bytes: number[] = [0];
+            for (const c of txEncoded) {
+              const idx = ALPHABET.indexOf(c);
+              if (idx === -1) throw new Error("Invalid base58 character");
+              let carry = idx;
+              for (let j = 0; j < bytes.length; j++) {
+                carry += bytes[j] * 58;
+                bytes[j] = carry & 0xff;
+                carry >>= 8;
+              }
+              while (carry > 0) {
+                bytes.push(carry & 0xff);
+                carry >>= 8;
+              }
+            }
+            // Handle leading zeros
+            for (const c of txEncoded) {
+              if (c === "1") bytes.push(0);
+              else break;
+            }
+            txBytes = new Uint8Array(bytes.reverse());
+          } else {
+            txBytes = Uint8Array.from(atob(txEncoded), (c) => c.charCodeAt(0));
+          }
 
           // Sign with Privy wallet
           const { signedTransaction } = await signTransaction({
@@ -178,7 +235,7 @@ export default function ChatArea() {
             wallet: solanaSignerWallet,
           });
 
-          // Encode signed transaction
+          // Encode signed transaction as base64
           const signedBase64 = btoa(
             String.fromCharCode(...signedTransaction)
           );
@@ -221,6 +278,146 @@ export default function ChatArea() {
     [solanaSignerWallet, signTransaction]
   );
 
+  const handleLaunchConfirm = useCallback(
+    async (msg: Message) => {
+      if (!msg.action || msg.action.type !== "launchToken" || !solanaSignerWallet) return;
+
+      setActionPending(msg.id);
+
+      try {
+        // Phase 1: Sign fee config transactions
+        const signedFeeConfigTxs: string[] = [];
+
+        for (const txEncoded of msg.action.transactions) {
+          // Base58 decode
+          const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+          const bytes: number[] = [0];
+          for (const c of txEncoded) {
+            const idx = ALPHABET.indexOf(c);
+            if (idx === -1) throw new Error("Invalid base58 character");
+            let carry = idx;
+            for (let j = 0; j < bytes.length; j++) {
+              carry += bytes[j] * 58;
+              bytes[j] = carry & 0xff;
+              carry >>= 8;
+            }
+            while (carry > 0) {
+              bytes.push(carry & 0xff);
+              carry >>= 8;
+            }
+          }
+          for (const c of txEncoded) {
+            if (c === "1") bytes.push(0);
+            else break;
+          }
+          const txBytes = new Uint8Array(bytes.reverse());
+
+          const { signedTransaction } = await signTransaction({
+            transaction: txBytes,
+            wallet: solanaSignerWallet,
+          });
+
+          signedFeeConfigTxs.push(btoa(String.fromCharCode(...signedTransaction)));
+        }
+
+        // Phase 2: Send fee config txs on-chain + get launch tx
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: "Fee config signed! Sending on-chain and preparing launch transaction...",
+          },
+        ]);
+
+        const launchParams = msg.action.launchParams;
+        if (!launchParams) throw new Error("Missing launch parameters");
+
+        const launchRes = await fetch("/api/bags/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            signedFeeConfigTxs,
+            ipfs: launchParams.ipfs,
+            tokenMint: msg.action.tokenMint,
+            wallet: solanaSignerWallet.address,
+            initialBuyLamports: launchParams.initialBuyLamports,
+            configKey: launchParams.configKey,
+          }),
+        });
+
+        const launchData = await launchRes.json();
+        if (launchData.status === "Failed") {
+          throw new Error(launchData.error || "Failed to create launch transaction");
+        }
+
+        // Phase 3: Sign and send the launch transaction
+        const launchTxEncoded = launchData.launchTransaction as string;
+        // Base58 decode the launch tx
+        const ALPHABET2 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        const lBytes: number[] = [0];
+        for (const c of launchTxEncoded) {
+          const idx = ALPHABET2.indexOf(c);
+          let carry = idx;
+          for (let j = 0; j < lBytes.length; j++) {
+            carry += lBytes[j] * 58;
+            lBytes[j] = carry & 0xff;
+            carry >>= 8;
+          }
+          while (carry > 0) {
+            lBytes.push(carry & 0xff);
+            carry >>= 8;
+          }
+        }
+        for (const c of launchTxEncoded) {
+          if (c === "1") lBytes.push(0);
+          else break;
+        }
+        const launchTxBytes = new Uint8Array(lBytes.reverse());
+
+        const { signedTransaction: signedLaunchTx } = await signTransaction({
+          transaction: launchTxBytes,
+          wallet: solanaSignerWallet,
+        });
+
+        const signedLaunchBase64 = btoa(String.fromCharCode(...signedLaunchTx));
+
+        // Send launch tx
+        const execRes = await fetch("/api/meteora/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signedTransactions: [signedLaunchBase64] }),
+        });
+
+        const execResult = await execRes.json();
+
+        const statusMsg: Message = {
+          id: Date.now().toString(),
+          role: "assistant",
+          content:
+            execResult.status === "Success"
+              ? `Token launched successfully! [View on Solscan](https://solscan.io/tx/${execResult.signatures[0]})\n\nToken Mint: ${msg.action.tokenMint}`
+              : `Token launch failed: ${execResult.error || execResult.status}`,
+        };
+
+        setMessages((prev) => [...prev, statusMsg]);
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : "Token launch failed";
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: `Token launch cancelled or failed: ${errMsg}`,
+          },
+        ]);
+      } finally {
+        setActionPending(null);
+      }
+    },
+    [solanaSignerWallet, signTransaction]
+  );
+
   const handleActionCancel = useCallback((msgId: string, actionType: string) => {
     setMessages((prev) =>
       prev.map((m) =>
@@ -229,7 +426,14 @@ export default function ChatArea() {
           : m
       )
     );
-    const label = actionType === "swap" ? "Swap" : "Liquidity operation";
+    const labels: Record<string, string> = {
+      swap: "Swap",
+      addLiquidity: "Liquidity deposit",
+      removeLiquidity: "Liquidity removal",
+      launchToken: "Token launch",
+      claimFees: "Fee claim",
+    };
+    const label = labels[actionType] || "Operation";
     setMessages((prev) => [
       ...prev,
       {
@@ -252,6 +456,7 @@ export default function ChatArea() {
 
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
     setIsLoading(true);
 
     try {
@@ -423,7 +628,7 @@ export default function ChatArea() {
                 {msg.action?.type === "addLiquidity" && !msg.action.cancelled && (
                   <div className="flex items-center gap-2 mt-2">
                     <button
-                      onClick={() => handleLiquidityConfirm(msg)}
+                      onClick={() => handleMultiTxConfirm(msg)}
                       disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
@@ -444,7 +649,7 @@ export default function ChatArea() {
                 {msg.action?.type === "removeLiquidity" && !msg.action.cancelled && (
                   <div className="flex items-center gap-2 mt-2">
                     <button
-                      onClick={() => handleLiquidityConfirm(msg)}
+                      onClick={() => handleMultiTxConfirm(msg)}
                       disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-orange-600 hover:bg-orange-500 disabled:bg-orange-800 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
@@ -454,6 +659,48 @@ export default function ChatArea() {
                     </button>
                     <button
                       onClick={() => handleActionCancel(msg.id, "removeLiquidity")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Launch Token confirmation buttons */}
+                {msg.action?.type === "launchToken" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleLaunchConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-violet-600 hover:bg-violet-500 disabled:bg-violet-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Launch: ${msg.action.tokenName} ($${msg.action.tokenSymbol})`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "launchToken")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Claim Fees confirmation buttons */}
+                {msg.action?.type === "claimFees" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleMultiTxConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-amber-600 hover:bg-amber-500 disabled:bg-amber-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : "Confirm: Claim Fees"}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "claimFees")}
                       disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
@@ -482,19 +729,30 @@ export default function ChatArea() {
       {/* Input */}
       <div className="px-6 pb-6">
         <div className="max-w-2xl mx-auto">
-          <div className="flex items-center gap-2 bg-zinc-800/50 border border-white/10 rounded-xl px-4 py-3">
-            <input
-              type="text"
+          <div className="flex items-end gap-2 bg-zinc-800/50 border border-white/10 rounded-xl px-4 py-3">
+            <textarea
+              ref={textareaRef}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSend()}
+              onChange={(e) => {
+                setInput(e.target.value);
+                // Auto-resize
+                e.target.style.height = "auto";
+                e.target.style.height = Math.min(e.target.scrollHeight, 150) + "px";
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
               placeholder={
                 authenticated
-                  ? "Ask me anything about crypto..."
+                  ? "Ask me anything about crypto... (Shift+Enter for new line)"
                   : "Login to get started..."
               }
               disabled={!authenticated || isLoading}
-              className="flex-1 bg-transparent outline-none text-sm text-white placeholder-zinc-500"
+              rows={1}
+              className="flex-1 bg-transparent outline-none text-sm text-white placeholder-zinc-500 resize-none max-h-[150px]"
             />
             <button
               onClick={() => handleSend()}

@@ -9,6 +9,15 @@ import {
   buildAddLiquidityTx,
   buildRemoveLiquidityTx,
 } from "@/app/lib/meteora";
+import {
+  getTokenCreators,
+  getTokenLifetimeFees,
+  getClaimablePositions,
+  createClaimTransactions,
+  createTokenInfo,
+  createFeeShareConfig,
+  createLaunchTransaction,
+} from "@/app/lib/bags";
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
@@ -21,6 +30,9 @@ You can help users with:
 1. Token swaps using Jupiter DEX - use the initiate_swap tool
 2. Providing liquidity on Meteora DLMM pools - use search_meteora_pools to find pools, then add_liquidity to deposit
 3. Removing liquidity from Meteora pools - use get_user_positions to find positions, then remove_liquidity to withdraw
+4. Launching new tokens on Bags.fm - use launch_token tool
+5. Checking token info (creators, lifetime fees) - use get_bags_token_info tool
+6. Checking and claiming fees from Bags token launches - use get_claimable_fees and claim_fees tools
 
 When showing a swap quote, clearly display:
 - What they're swapping (amount + token)
@@ -35,6 +47,14 @@ When helping with Meteora liquidity:
 - For removing liquidity, first use get_user_positions with the pool address to find the user's positions, then call remove_liquidity with the position address
 - Liquidity is added using a Spot strategy around the active bin (current price)
 - Always tell the user to confirm the transaction in the UI
+
+When helping with Bags token launches:
+- To launch a token, you need: name, symbol, description, and an image URL. Optionally twitter/website/telegram links.
+- The launch flow: 1) create token metadata, 2) create fee share config, 3) create launch transaction, 4) user signs
+- The launch_token tool handles all steps and returns a transaction for the user to confirm
+- For token info, use get_bags_token_info with the token mint address to see creators and lifetime fees
+- For claimable fees, use get_claimable_fees to see unclaimed revenue from token launches
+- For claiming, use claim_fees which builds claim transactions for the user to sign
 
 Always be helpful, accurate, and concise.`;
 
@@ -203,6 +223,109 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "launch_token",
+      description:
+        "Launches a new token on Solana via Bags.fm. Handles the full flow: creates token metadata, fee share config, and launch transaction. The user must confirm the transaction in the UI. Requires: name, symbol, description, imageUrl. Optional: twitter, website, telegram URLs, and initialBuySOL (SOL amount for initial buy, default 0).",
+      parameters: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            description: "Token name (1-32 characters)",
+          },
+          symbol: {
+            type: "string",
+            description: "Token symbol/ticker (e.g. 'DOGE', 'PEPE')",
+          },
+          description: {
+            type: "string",
+            description: "Token description",
+          },
+          imageUrl: {
+            type: "string",
+            description: "URL to the token image/logo",
+          },
+          twitter: {
+            type: "string",
+            description: "Twitter/X URL for the token (optional)",
+          },
+          website: {
+            type: "string",
+            description: "Website URL for the token (optional)",
+          },
+          telegram: {
+            type: "string",
+            description: "Telegram URL for the token (optional)",
+          },
+          initialBuySOL: {
+            type: "number",
+            description: "Amount of SOL for initial buy (optional, default 0). E.g. 0.1 for 0.1 SOL initial purchase.",
+          },
+        },
+        required: ["name", "symbol", "description", "imageUrl"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_bags_token_info",
+      description:
+        "Gets information about a token launched via Bags.fm, including creators, lifetime fees earned, and claim statistics. Use when the user asks about a specific token's launch info or revenue.",
+      parameters: {
+        type: "object",
+        properties: {
+          tokenMint: {
+            type: "string",
+            description: "The token's mint address (public key)",
+          },
+        },
+        required: ["tokenMint"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_claimable_fees",
+      description:
+        "Gets all claimable fee positions from Bags.fm token launches for the user's wallet. Shows unclaimed revenue from tokens the user created or has fee share in.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "claim_fees",
+      description:
+        "Claims fees from a specific Bags.fm token launch position. Returns transactions for the user to sign. Use after get_claimable_fees to know which positions have claimable fees.",
+      parameters: {
+        type: "object",
+        properties: {
+          tokenMint: {
+            type: "string",
+            description: "The token mint address to claim fees for",
+          },
+          virtualPoolAddress: {
+            type: "string",
+            description: "The virtual pool address (from get_claimable_fees results)",
+          },
+          programId: {
+            type: "string",
+            description: "The fee share program ID (from get_claimable_fees results)",
+          },
+          isCustomFeeVault: {
+            type: "boolean",
+            description: "Whether this uses a custom fee vault (from get_claimable_fees results)",
+          },
+        },
+        required: ["tokenMint", "virtualPoolAddress", "programId"],
+      },
+    },
+  },
 ];
 
 interface ChatMessage {
@@ -239,6 +362,23 @@ interface ChatResponse {
         transactions: string[]; // base64-encoded transactions
         poolAddress: string;
         positionAddress: string;
+      }
+    | {
+        type: "launchToken";
+        transactions: string[]; // base58-encoded fee config transactions
+        tokenName: string;
+        tokenSymbol: string;
+        tokenMint: string;
+        launchParams?: {
+          ipfs: string;
+          configKey: string;
+          initialBuyLamports: number;
+        };
+      }
+    | {
+        type: "claimFees";
+        transactions: string[]; // base58-encoded transactions to sign
+        tokenMint: string;
       };
 }
 
@@ -563,6 +703,164 @@ export async function POST(request: NextRequest) {
                 };
               } catch (error) {
                 const msg = error instanceof Error ? error.message : "Remove liquidity failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "launch_token": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { name, symbol, description, imageUrl, twitter, website, telegram, initialBuySOL } = args;
+
+              try {
+                // Check SOL balance — launching requires ~0.1 SOL for rent + fees
+                const minSOLForLaunch = 0.1 + (initialBuySOL || 0);
+                const balance = await getSOLBalance(walletAddress);
+                if (balance.sol < minSOLForLaunch) {
+                  result = {
+                    error: `Insufficient SOL to launch a token. You have ${balance.sol.toFixed(4)} SOL but need at least ~${minSOLForLaunch.toFixed(2)} SOL (for account rent + transaction fees${initialBuySOL ? ` + ${initialBuySOL} SOL initial buy` : ""}). Please add more SOL to your wallet first.`,
+                  };
+                  break;
+                }
+
+                // Step 1: Create token metadata
+                console.log("[bags] Step 1: Creating token info...");
+                const tokenInfo = await createTokenInfo({
+                  name,
+                  symbol: symbol.toUpperCase().replace("$", ""),
+                  description,
+                  imageUrl,
+                  twitter,
+                  website,
+                  telegram,
+                });
+                console.log("[bags] Token info created:", tokenInfo.tokenMint);
+
+                // Step 2: Create fee share config (creator gets 100%)
+                console.log("[bags] Step 2: Creating fee share config...");
+                const feeConfig = await createFeeShareConfig({
+                  payer: walletAddress,
+                  baseMint: tokenInfo.tokenMint,
+                  feeClaimers: [{ user: walletAddress, userBps: 10000 }],
+                });
+                console.log("[bags] Fee config created, meteoraConfigKey:", feeConfig.meteoraConfigKey);
+
+                // Fee config transactions need to be signed and sent FIRST,
+                // then the launch tx can be created. The frontend handles this
+                // two-phase flow via the /api/bags/launch endpoint.
+                const initialBuyLamports = Math.round((initialBuySOL || 0) * 1e9);
+
+                const feeConfigTxStrings = feeConfig.transactions.map((t) => t.transaction);
+
+                pendingAction = {
+                  type: "launchToken",
+                  transactions: feeConfigTxStrings,
+                  tokenName: name,
+                  tokenSymbol: symbol,
+                  tokenMint: tokenInfo.tokenMint,
+                  // Extra data needed for phase 2 (creating launch tx after fee config is on-chain)
+                  launchParams: {
+                    ipfs: tokenInfo.tokenMetadata,
+                    configKey: feeConfig.meteoraConfigKey,
+                    initialBuyLamports,
+                  },
+                };
+
+                result = {
+                  success: true,
+                  message: `Token "${name}" ($${symbol}) is ready to launch! Mint: ${tokenInfo.tokenMint}. ${initialBuySOL ? `Initial buy: ${initialBuySOL} SOL. ` : ""}Please confirm the transaction to proceed.`,
+                  tokenMint: tokenInfo.tokenMint,
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Token launch failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "get_bags_token_info": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { tokenMint } = args;
+
+              try {
+                const [creators, lifetimeFees] = await Promise.all([
+                  getTokenCreators(tokenMint).catch(() => []),
+                  getTokenLifetimeFees(tokenMint).catch(() => "0"),
+                ]);
+
+                const feesSOL = Number(lifetimeFees) / 1e9;
+                result = {
+                  creators: creators.map((c) => ({
+                    username: c.providerUsername || c.username,
+                    provider: c.provider,
+                    wallet: c.wallet,
+                    royalty: `${(c.royaltyBps / 100).toFixed(2)}%`,
+                    isCreator: c.isCreator,
+                  })),
+                  lifetimeFees: `${feesSOL.toFixed(4)} SOL`,
+                  lifetimeFeesLamports: lifetimeFees,
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Failed to fetch token info";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "get_claimable_fees": {
+              try {
+                const positions = await getClaimablePositions(walletAddress);
+                if (positions.length === 0) {
+                  result = { message: "You have no claimable fees from Bags token launches." };
+                } else {
+                  result = {
+                    positions: positions.map((p) => ({
+                      tokenMint: p.baseMint,
+                      claimableSOL: (p.totalClaimableLamportsUserShare / 1e9).toFixed(4),
+                      claimableDisplay: p.claimableDisplayAmount,
+                      virtualPool: p.virtualPool || p.virtualPoolAddress,
+                      isMigrated: p.isMigrated,
+                      programId: p.programId,
+                      isCustomFeeVault: p.isCustomFeeVault,
+                    })),
+                  };
+                }
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Failed to fetch claimable fees";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "claim_fees": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const { tokenMint, virtualPoolAddress, programId, isCustomFeeVault } = args;
+
+              try {
+                const claimResult = await createClaimTransactions({
+                  feeClaimer: walletAddress,
+                  tokenMint,
+                  virtualPoolAddress,
+                  claimVirtualPoolFees: true,
+                  claimDammV2Fees: false,
+                  isCustomFeeVault: isCustomFeeVault || false,
+                  feeShareProgramId: programId,
+                });
+
+                const txStrings = claimResult.transactions.map((t) => t.transaction);
+
+                pendingAction = {
+                  type: "claimFees",
+                  transactions: txStrings,
+                  tokenMint,
+                };
+
+                result = {
+                  success: true,
+                  message: `Fee claim transaction prepared for token ${tokenMint.slice(0, 8)}... Transaction ready for user to sign.`,
+                };
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : "Claim fees failed";
                 result = { error: msg };
               }
               break;
