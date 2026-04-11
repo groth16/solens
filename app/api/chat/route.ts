@@ -458,6 +458,7 @@ interface ChatMessage {
 // Response type that can include an action for the frontend
 interface ChatResponse {
   message: string;
+  quickReplies?: { label: string; prompt: string }[];
   action?:
     | {
         type: "swap";
@@ -527,6 +528,103 @@ interface ChatResponse {
       };
 }
 
+function generateQuickReplies(
+  results: { name: string; result: unknown }[]
+): { label: string; prompt: string }[] {
+  const replies: { label: string; prompt: string }[] = [];
+
+  for (const { name, result } of results) {
+    const data = result as Record<string, unknown>;
+
+    // Meteora pool search → buttons to select a pool
+    if (name === "search_meteora_pools" && Array.isArray(data.pools)) {
+      const pools = data.pools as { name: string; address: string; apr: string }[];
+      for (const pool of pools.slice(0, 6)) {
+        replies.push({
+          label: `${pool.name} · ${pool.apr} APR`,
+          prompt: `Deposit into the ${pool.name} pool at ${pool.address}`,
+        });
+      }
+    }
+
+    // Prediction market search → YES/NO buttons per market
+    if (name === "search_prediction_events" && Array.isArray(data.events)) {
+      const events = data.events as {
+        title: string;
+        markets: { marketId: string; title: string; yesPrice: string; noPrice: string }[];
+      }[];
+      for (const event of events.slice(0, 4)) {
+        for (const market of event.markets.slice(0, 2)) {
+          const title =
+            market.title.length > 50
+              ? market.title.slice(0, 47) + "..."
+              : market.title;
+          replies.push({
+            label: `YES ${market.yesPrice} · ${title}`,
+            prompt: `Bet YES on market ${market.marketId}`,
+          });
+          replies.push({
+            label: `NO ${market.noPrice} · ${title}`,
+            prompt: `Bet NO on market ${market.marketId}`,
+          });
+        }
+      }
+    }
+
+    // Meteora user positions → remove buttons
+    if (name === "get_user_positions" && Array.isArray(data.positions)) {
+      const positions = data.positions as {
+        poolName: string;
+        poolAddress: string;
+        positionAddress: string;
+      }[];
+      for (const pos of positions.slice(0, 5)) {
+        replies.push({
+          label: `Remove from ${pos.poolName}`,
+          prompt: `Remove liquidity from position ${pos.positionAddress} in pool ${pos.poolAddress}`,
+        });
+      }
+    }
+
+    // Prediction positions → sell or claim buttons
+    if (name === "get_prediction_positions" && Array.isArray(data.positions)) {
+      const positions = data.positions as {
+        positionPubkey: string;
+        market: string;
+        side: string;
+        claimable: boolean;
+        marketStatus: string;
+      }[];
+      for (const pos of positions.slice(0, 5)) {
+        if (pos.claimable) {
+          replies.push({
+            label: `Claim · ${pos.market}`,
+            prompt: `Claim winnings from position ${pos.positionPubkey}`,
+          });
+        } else if (pos.marketStatus === "open") {
+          replies.push({
+            label: `Sell ${pos.side} · ${pos.market}`,
+            prompt: `Sell my prediction position ${pos.positionPubkey}`,
+          });
+        }
+      }
+    }
+
+    // Claimable Bags fees → claim buttons
+    if (name === "get_claimable_fees" && Array.isArray(data.positions)) {
+      const positions = data.positions as { tokenMint: string; claimableSOL: string }[];
+      for (const pos of positions.slice(0, 5)) {
+        replies.push({
+          label: `Claim ${pos.claimableSOL} SOL`,
+          prompt: `Claim fees from token ${pos.tokenMint}`,
+        });
+      }
+    }
+  }
+
+  return replies.slice(0, 10);
+}
+
 export async function POST(request: NextRequest) {
   try {
     const { message, walletAddress, history } = (await request.json()) as {
@@ -571,6 +669,7 @@ export async function POST(request: NextRequest) {
 
     let choice = response.choices[0];
     let pendingAction: ChatResponse["action"] | undefined;
+    const toolResults: { name: string; result: unknown }[] = [];
 
     // Tool-call loop
     while (choice.message.tool_calls && choice.message.tool_calls.length > 0) {
@@ -1248,6 +1347,7 @@ export async function POST(request: NextRequest) {
           tool_call_id: toolCall.id,
           content: JSON.stringify(result),
         });
+        toolResults.push({ name: toolCall.function.name, result });
       }
 
       const loopParams: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
@@ -1267,6 +1367,12 @@ export async function POST(request: NextRequest) {
     const chatResponse: ChatResponse = { message: assistantMessage };
     if (pendingAction) {
       chatResponse.action = pendingAction;
+    }
+
+    // Generate quick reply buttons from tool results (only when no pending action)
+    if (!pendingAction && toolResults.length > 0) {
+      const qr = generateQuickReplies(toolResults);
+      if (qr.length > 0) chatResponse.quickReplies = qr;
     }
 
     return NextResponse.json(chatResponse);

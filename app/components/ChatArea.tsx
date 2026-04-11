@@ -5,11 +5,17 @@ import { usePrivy } from "@privy-io/react-auth";
 import { useWallets as useSolanaWallets, useSignTransaction } from "@privy-io/react-auth/solana";
 import Markdown from "react-markdown";
 
+interface QuickReply {
+  label: string;
+  prompt: string;
+}
+
 interface Message {
   id: string;
   role: "user" | "assistant";
   content: string;
   action?: MessageAction;
+  quickReplies?: QuickReply[];
 }
 
 interface SwapAction {
@@ -612,6 +618,10 @@ export default function ChatArea() {
       content,
     };
 
+    // Clear quick replies from all previous messages
+    setMessages((prev) =>
+      prev.map((m) => (m.quickReplies ? { ...m, quickReplies: undefined } : m))
+    );
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     if (textareaRef.current) textareaRef.current.style.height = "auto";
@@ -640,6 +650,7 @@ export default function ChatArea() {
         role: "assistant",
         content: data.message || data.error || "Something went wrong.",
         action: data.action || undefined,
+        quickReplies: data.quickReplies || undefined,
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
@@ -927,6 +938,21 @@ export default function ChatArea() {
                     >
                       Cancel
                     </button>
+                  </div>
+                )}
+                {/* Quick reply buttons */}
+                {msg.quickReplies && msg.quickReplies.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-2 max-w-[80%]">
+                    {msg.quickReplies.map((qr, i) => (
+                      <button
+                        key={i}
+                        onClick={() => handleSend(qr.prompt)}
+                        disabled={isLoading}
+                        className="px-3 py-1.5 text-xs font-medium bg-white/5 hover:bg-violet-600/20 border border-white/10 hover:border-violet-500/40 text-zinc-300 hover:text-violet-300 rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {qr.label}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
