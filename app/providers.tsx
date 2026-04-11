@@ -26,7 +26,7 @@ export default function Providers({ children }: { children: React.ReactNode }) {
           accentColor: "#7C3AED",
           loginMessage: "Welcome to Solens",
         },
-        loginMethods: ["google", "apple", "twitter", "email", "github"],
+        loginMethods: ["google", "email"],
         embeddedWallets: {
           solana: {
             createOnLogin: "users-without-wallets",
