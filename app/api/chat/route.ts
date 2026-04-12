@@ -19,6 +19,14 @@ import {
   createLaunchTransaction,
 } from "@/app/lib/bags";
 import {
+  getCollectionStats as getMECollectionStats,
+  getCollectionListings as getMEListings,
+  getWalletNFTs as getMEWalletNFTs,
+  getNFTByMint as getMENFTByMint,
+  getBuyNowTx as getMEBuyNowTx,
+  getListNFTTx as getMEListNFTTx,
+} from "@/app/lib/magiceden";
+import {
   searchEvents as searchPredictionEvents,
   listEvents as listPredictionEvents,
   getMarket as getPredictionMarket,
@@ -44,6 +52,7 @@ You can help users with:
 5. Checking token info (creators, lifetime fees) - use get_bags_token_info tool
 6. Checking and claiming fees from Bags token launches - use get_claimable_fees and claim_fees tools
 7. Prediction markets via Jupiter - search events, place bets on outcomes, view positions, sell positions, claim winnings
+8. NFT trading on Magic Eden - search collections, browse listings, buy NFTs, and list your NFTs for sale
 
 When showing a swap quote, clearly display:
 - What they're swapping (amount + token)
@@ -78,6 +87,15 @@ When helping with prediction markets:
 - Price = probability. 70¢ YES = 70% chance. If you buy YES at 70¢ and YES wins, profit is 30¢ per contract. Losing contracts expire worthless.
 - Each winning contract pays out exactly $1.00 with no claim fees.
 - When showing markets to users, always include the marketId so they can reference it.
+
+When helping with NFT trading on Magic Eden:
+- Use search_nft_collection to look up a collection by its symbol (lowercase with underscores, e.g. "okay_bears", "degods", "mad_lads", "tensorians")
+- Use get_nft_listings to see active listings with prices, sellers, and listing details
+- To buy an NFT, use buy_nft with the EXACT listing data from get_nft_listings (tokenMint, seller, tokenAddress as tokenATA, price, expiry, auctionHouse). Do NOT modify or omit these values.
+- To list (sell) an NFT, first check the user's NFTs with get_my_nfts, then use list_nft with the mint address and desired price in SOL
+- Collection symbols are lowercase with underscores (e.g. "okay_bears" not "Okay Bears")
+- Floor prices and volume from stats are in lamports (already converted to SOL in results)
+- Listing prices are in SOL
 - AVOID short-lived markets (5-15 minute windows like "Bitcoin Up or Down - April 11, 1:35PM-1:40PM ET") — these often fail because the keeper can't fill them in time. Prefer longer-term markets (daily, weekly, monthly) for reliable fills.
 
 Always be helpful, accurate, and concise.`;
@@ -448,6 +466,119 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "search_nft_collection",
+      description:
+        "Searches for an NFT collection on Magic Eden by its symbol. Returns collection stats including floor price, listed count, and volume. Use when the user asks about an NFT collection or wants to browse/buy/sell NFTs.",
+      parameters: {
+        type: "object",
+        properties: {
+          symbol: {
+            type: "string",
+            description:
+              "The collection symbol on Magic Eden (e.g. 'okay_bears', 'degods', 'mad_lads', 'tensorians'). Use lowercase with underscores.",
+          },
+        },
+        required: ["symbol"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_nft_listings",
+      description:
+        "Gets active NFT listings for sale in a collection on Magic Eden. Returns listed NFTs with prices, seller addresses, and all data needed for buying. Use after search_nft_collection to view what's for sale.",
+      parameters: {
+        type: "object",
+        properties: {
+          symbol: {
+            type: "string",
+            description: "The collection symbol (e.g. 'okay_bears')",
+          },
+          limit: {
+            type: "number",
+            description: "Number of listings to return (default 10, max 20)",
+          },
+        },
+        required: ["symbol"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_my_nfts",
+      description:
+        "Gets the user's NFT holdings from their wallet. Shows all NFTs they own with collection info, names, and list status. Use when the user wants to see their NFTs or list one for sale.",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "buy_nft",
+      description:
+        "Buys a listed NFT on Magic Eden. Requires listing details from get_nft_listings results. Returns a transaction for the user to sign. IMPORTANT: Pass the EXACT values from the listing data — do not modify seller, tokenMint, tokenAddress, price, or expiry.",
+      parameters: {
+        type: "object",
+        properties: {
+          tokenMint: {
+            type: "string",
+            description: "The NFT's mint address (from listing data)",
+          },
+          seller: {
+            type: "string",
+            description: "The seller's wallet address (from listing data)",
+          },
+          tokenATA: {
+            type: "string",
+            description:
+              "The seller's token account address (tokenAddress field from listing data)",
+          },
+          price: {
+            type: "number",
+            description: "The listing price in SOL (priceRaw from listing data)",
+          },
+          sellerExpiry: {
+            type: "number",
+            description:
+              "The seller's expiry timestamp (expiry field from listing data, 0 if not set)",
+          },
+          auctionHouseAddress: {
+            type: "string",
+            description:
+              "The auction house address (auctionHouse from listing data, optional)",
+          },
+        },
+        required: ["tokenMint", "seller", "tokenATA", "price"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_nft",
+      description:
+        "Lists a user's NFT for sale on Magic Eden at a specified price. Returns a transaction for the user to sign. The user must own the NFT. Use get_my_nfts first to find the NFT's mint address.",
+      parameters: {
+        type: "object",
+        properties: {
+          tokenMint: {
+            type: "string",
+            description: "The NFT's mint address (from get_my_nfts results)",
+          },
+          priceSOL: {
+            type: "number",
+            description: "The listing price in SOL (e.g. 1.5 for 1.5 SOL)",
+          },
+        },
+        required: ["tokenMint", "priceSOL"],
+      },
+    },
+  },
 ];
 
 interface ChatMessage {
@@ -525,6 +656,20 @@ interface ChatResponse {
         positionPubkey: string;
         payoutUsd: string;
         marketTitle: string;
+      }
+    | {
+        type: "buyNFT";
+        transaction: string; // base64
+        tokenMint: string;
+        price: number;
+        nftName: string;
+      }
+    | {
+        type: "listNFT";
+        transaction: string; // base64
+        tokenMint: string;
+        price: number;
+        nftName: string;
       };
 }
 
@@ -617,6 +762,50 @@ function generateQuickReplies(
         replies.push({
           label: `Claim ${pos.claimableSOL} SOL`,
           prompt: `Claim fees from token ${pos.tokenMint}`,
+        });
+      }
+    }
+
+    // NFT collection search → view listings button
+    if (name === "search_nft_collection" && data.symbol) {
+      replies.push({
+        label: `View ${data.symbol} listings`,
+        prompt: `Show me the NFT listings for ${data.symbol as string}`,
+      });
+    }
+
+    // NFT listings → buy buttons
+    if (name === "get_nft_listings" && Array.isArray(data.listings)) {
+      const listings = data.listings as {
+        tokenMint: string;
+        name: string;
+        price: string;
+        priceRaw: number;
+      }[];
+      for (const l of listings.slice(0, 5)) {
+        const label = l.name.length > 20 ? l.name.slice(0, 17) + "..." : l.name;
+        replies.push({
+          label: `Buy "${label}" · ${l.price}`,
+          prompt: `Buy the NFT "${l.name}" with mint ${l.tokenMint}`,
+        });
+      }
+    }
+
+    // User NFTs → list buttons
+    if (name === "get_my_nfts" && Array.isArray(data.nfts)) {
+      const nfts = data.nfts as {
+        mintAddress: string;
+        name: string;
+        listStatus: string;
+      }[];
+      for (const n of nfts
+        .filter((n) => n.listStatus !== "listed")
+        .slice(0, 5)) {
+        const label =
+          n.name.length > 25 ? n.name.slice(0, 22) + "..." : n.name;
+        replies.push({
+          label: `List "${label}"`,
+          prompt: `List my NFT "${n.name}" (${n.mintAddress}) for sale`,
         });
       }
     }
@@ -1332,6 +1521,187 @@ export async function POST(request: NextRequest) {
                 };
               } catch (error) {
                 const msg = error instanceof Error ? error.message : "Claim payout failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "search_nft_collection": {
+              const args = JSON.parse(toolCall.function.arguments);
+              try {
+                const stats = await getMECollectionStats(args.symbol);
+                const floorSOL = stats.floorPrice
+                  ? (stats.floorPrice / 1e9).toFixed(4)
+                  : "N/A";
+                const volumeSOL = stats.volumeAll
+                  ? (stats.volumeAll / 1e9).toFixed(2)
+                  : "N/A";
+                const avgPriceSOL = stats.avgPrice24hr
+                  ? (stats.avgPrice24hr / 1e9).toFixed(4)
+                  : "N/A";
+                result = {
+                  symbol: stats.symbol,
+                  floorPrice: `${floorSOL} SOL`,
+                  listedCount: stats.listedCount,
+                  avgPrice24h: `${avgPriceSOL} SOL`,
+                  totalVolume: `${volumeSOL} SOL`,
+                };
+              } catch (error) {
+                const msg =
+                  error instanceof Error
+                    ? error.message
+                    : "Collection search failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "get_nft_listings": {
+              const args = JSON.parse(toolCall.function.arguments);
+              const limit = Math.min(args.limit || 10, 20);
+              try {
+                const listings = await getMEListings(args.symbol, 0, limit);
+                if (listings.length === 0) {
+                  result = {
+                    message:
+                      "No active listings found for this collection.",
+                  };
+                } else {
+                  result = {
+                    listings: listings.map((l) => ({
+                      tokenMint: l.tokenMint,
+                      name: l.token?.name || l.tokenMint.slice(0, 8) + "...",
+                      seller: l.seller,
+                      tokenAddress: l.tokenAddress,
+                      price: `${l.price} SOL`,
+                      priceRaw: l.price,
+                      expiry: l.expiry,
+                      auctionHouse: l.auctionHouse,
+                      image: l.token?.image || l.extra?.img || null,
+                      collection: l.token?.collectionName || args.symbol,
+                    })),
+                    _note:
+                      "Use the EXACT tokenMint, seller, tokenAddress (as tokenATA), priceRaw (as price), expiry, and auctionHouse values when calling buy_nft.",
+                  };
+                }
+              } catch (error) {
+                const msg =
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to fetch listings";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "get_my_nfts": {
+              try {
+                const nfts = await getMEWalletNFTs(walletAddress);
+                if (nfts.length === 0) {
+                  result = { message: "You don't own any NFTs." };
+                } else {
+                  result = {
+                    nfts: nfts.map((n) => ({
+                      mintAddress: n.mintAddress,
+                      name: n.name,
+                      collection:
+                        n.collectionName || n.collection || "Unknown",
+                      image: n.image || null,
+                      listStatus: n.listStatus || "unlisted",
+                      price: n.price ? `${n.price} SOL` : null,
+                    })),
+                  };
+                }
+              } catch (error) {
+                const msg =
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to fetch NFTs";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "buy_nft": {
+              const args = JSON.parse(toolCall.function.arguments);
+              try {
+                console.log("[magiceden] Creating buy tx:", args);
+                const tx = await getMEBuyNowTx({
+                  buyer: walletAddress,
+                  seller: args.seller,
+                  tokenMint: args.tokenMint,
+                  tokenATA: args.tokenATA,
+                  price: args.price,
+                  sellerExpiry: args.sellerExpiry || 0,
+                  auctionHouseAddress: args.auctionHouseAddress,
+                });
+
+                let nftName = args.tokenMint.slice(0, 8) + "...";
+                try {
+                  const nftInfo = await getMENFTByMint(args.tokenMint);
+                  if (nftInfo.name) nftName = nftInfo.name;
+                } catch {
+                  // use truncated mint as fallback name
+                }
+
+                pendingAction = {
+                  type: "buyNFT",
+                  transaction: tx,
+                  tokenMint: args.tokenMint,
+                  price: args.price,
+                  nftName,
+                };
+
+                result = {
+                  success: true,
+                  message: `Buy order prepared: "${nftName}" for ${args.price} SOL. Please confirm the transaction.`,
+                };
+              } catch (error) {
+                const msg =
+                  error instanceof Error ? error.message : "Buy NFT failed";
+                result = { error: msg };
+              }
+              break;
+            }
+
+            case "list_nft": {
+              const args = JSON.parse(toolCall.function.arguments);
+              try {
+                const priceLamports = Math.round(args.priceSOL * 1e9);
+                console.log("[magiceden] Creating list tx:", {
+                  tokenMint: args.tokenMint,
+                  priceSOL: args.priceSOL,
+                  priceLamports,
+                });
+                const tx = await getMEListNFTTx({
+                  seller: walletAddress,
+                  tokenMint: args.tokenMint,
+                  priceLamports,
+                });
+
+                let nftName = args.tokenMint.slice(0, 8) + "...";
+                try {
+                  const nftInfo = await getMENFTByMint(args.tokenMint);
+                  if (nftInfo.name) nftName = nftInfo.name;
+                } catch {
+                  // use truncated mint as fallback name
+                }
+
+                pendingAction = {
+                  type: "listNFT",
+                  transaction: tx,
+                  tokenMint: args.tokenMint,
+                  price: args.priceSOL,
+                  nftName,
+                };
+
+                result = {
+                  success: true,
+                  message: `Listing prepared: "${nftName}" for ${args.priceSOL} SOL on Magic Eden. Please confirm the transaction.`,
+                };
+              } catch (error) {
+                const msg =
+                  error instanceof Error ? error.message : "List NFT failed";
                 result = { error: msg };
               }
               break;

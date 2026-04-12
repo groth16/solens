@@ -100,7 +100,25 @@ interface ClaimPredictionAction {
   cancelled?: boolean;
 }
 
-type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction | LaunchTokenAction | ClaimFeesAction | PredictionOrderAction | SellPredictionAction | ClaimPredictionAction;
+interface BuyNFTAction {
+  type: "buyNFT";
+  transaction: string; // base64
+  tokenMint: string;
+  price: number;
+  nftName: string;
+  cancelled?: boolean;
+}
+
+interface ListNFTAction {
+  type: "listNFT";
+  transaction: string; // base64
+  tokenMint: string;
+  price: number;
+  nftName: string;
+  cancelled?: boolean;
+}
+
+type MessageAction = SwapAction | AddLiquidityAction | RemoveLiquidityAction | LaunchTokenAction | ClaimFeesAction | PredictionOrderAction | SellPredictionAction | ClaimPredictionAction | BuyNFTAction | ListNFTAction;
 
 const suggestedPrompts = [
   "What is my wallet address?",
@@ -110,7 +128,8 @@ const suggestedPrompts = [
   "Swap 0.1 SOL for USDC",
   "Search Meteora pools for SOL-USDC",
   "Show trending crypto prediction markets",
-  "Show my prediction market positions",
+  "Show my NFTs",
+  "Show me Mad Lads NFT collection",
 ];
 
 export default function ChatArea() {
@@ -579,6 +598,63 @@ export default function ChatArea() {
     [solanaSignerWallet, signTransaction]
   );
 
+  const handleNFTConfirm = useCallback(
+    async (msg: Message) => {
+      if (!msg.action || !solanaSignerWallet) return;
+      const type = msg.action.type;
+      if (type !== "buyNFT" && type !== "listNFT") return;
+
+      setActionPending(msg.id);
+      const actionType = type === "buyNFT" ? "NFT purchase" : "NFT listing";
+
+      try {
+        const txBytes = Uint8Array.from(atob(msg.action.transaction), (c) =>
+          c.charCodeAt(0)
+        );
+
+        const { signedTransaction } = await signTransaction({
+          transaction: txBytes,
+          wallet: solanaSignerWallet,
+        });
+
+        const signedBase64 = btoa(String.fromCharCode(...signedTransaction));
+
+        const res = await fetch("/api/meteora/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signedTransactions: [signedBase64] }),
+        });
+
+        const result = await res.json();
+
+        const statusMsg: Message = {
+          id: Date.now().toString(),
+          role: "assistant",
+          content:
+            result.status === "Success"
+              ? `${actionType} successful! [View on Solscan](https://solscan.io/tx/${result.signatures[0]})`
+              : `${actionType} failed: ${result.error || result.status}`,
+        };
+
+        setMessages((prev) => [...prev, statusMsg]);
+      } catch (error) {
+        const errMsg =
+          error instanceof Error ? error.message : `${actionType} signing failed`;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now().toString(),
+            role: "assistant",
+            content: `${actionType} cancelled or failed: ${errMsg}`,
+          },
+        ]);
+      } finally {
+        setActionPending(null);
+      }
+    },
+    [solanaSignerWallet, signTransaction]
+  );
+
   const handleActionCancel = useCallback((msgId: string, actionType: string) => {
     setMessages((prev) =>
       prev.map((m) =>
@@ -596,6 +672,8 @@ export default function ChatArea() {
       predictionOrder: "Prediction order",
       sellPrediction: "Position sell",
       claimPrediction: "Payout claim",
+      buyNFT: "NFT purchase",
+      listNFT: "NFT listing",
     };
     const label = labels[actionType] || "Operation";
     setMessages((prev) => [
@@ -933,6 +1011,48 @@ export default function ChatArea() {
                     </button>
                     <button
                       onClick={() => handleActionCancel(msg.id, "claimPrediction")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* Buy NFT confirmation buttons */}
+                {msg.action?.type === "buyNFT" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleNFTConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-pink-600 hover:bg-pink-500 disabled:bg-pink-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `Buy "${msg.action.nftName}" for ${msg.action.price} SOL`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "buyNFT")}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {/* List NFT confirmation buttons */}
+                {msg.action?.type === "listNFT" && !msg.action.cancelled && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={() => handleNFTConfirm(msg)}
+                      disabled={actionPending === msg.id}
+                      className="px-4 py-2 text-sm font-medium bg-cyan-600 hover:bg-cyan-500 disabled:bg-cyan-800 disabled:cursor-not-allowed rounded-xl transition-colors"
+                    >
+                      {actionPending === msg.id
+                        ? "Signing..."
+                        : `List "${msg.action.nftName}" for ${msg.action.price} SOL`}
+                    </button>
+                    <button
+                      onClick={() => handleActionCancel(msg.id, "listNFT")}
                       disabled={actionPending === msg.id}
                       className="px-4 py-2 text-sm font-medium bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-colors"
                     >
