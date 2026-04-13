@@ -1339,9 +1339,9 @@ export async function POST(request: NextRequest) {
                       .filter((m) => m.status === "open" && (m.closeTime - nowSec) > MIN_TIME_LEFT)
                       .map((m) => ({
                         marketId: m.marketId, // USE THIS EXACT ID for buy_prediction
-                        title: m.metadata?.title || m.title,
+                        title: m.title || m.metadata?.title,
                         status: m.status,
-                        hasLiquidity: !!m.metadata?.isTeamMarket,
+                        hasLiquidity: !!(m as unknown as Record<string, unknown>).isTeamMarket,
                         yesPrice: m.pricing.buyYesPriceUsd
                           ? `$${(m.pricing.buyYesPriceUsd / 1_000_000).toFixed(2)}`
                           : "N/A",
