@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getOrderStatus } from "@/app/lib/prediction";
 
+// Run in a non-US region to avoid Jupiter Prediction Market geo-restrictions
+export const preferredRegion = "lhr1";
+
 /**
  * Poll prediction order status after on-chain submission.
  * The order creation tx succeeds on-chain, but the keeper fills it asynchronously.

@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import OpenAI from "openai";
+
+// Run in a non-US region to avoid Jupiter Prediction Market geo-restrictions
+export const preferredRegion = "lhr1";
 import { getSOLBalance, getTokenAccounts, getWalletOverview } from "@/app/lib/solana";
 import { getTokenPrices, resolveTokenMint, getSwapOrder, getDecimals } from "@/app/lib/jupiter";
 import {
