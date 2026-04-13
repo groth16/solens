@@ -1,8 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import OpenAI from "openai";
-
-// Run in a non-US region to avoid Jupiter Prediction Market geo-restrictions
-export const preferredRegion = "lhr1";
 import { getSOLBalance, getTokenAccounts, getWalletOverview } from "@/app/lib/solana";
 import { getTokenPrices, resolveTokenMint, getSwapOrder, getDecimals } from "@/app/lib/jupiter";
 import {
@@ -99,7 +96,9 @@ When helping with NFT trading on Magic Eden:
 - Collection symbols are lowercase with underscores (e.g. "okay_bears" not "Okay Bears")
 - Floor prices and volume from stats are in lamports (already converted to SOL in results)
 - Listing prices are in SOL
-- AVOID short-lived markets (5-15 minute windows like "Bitcoin Up or Down - April 11, 1:35PM-1:40PM ET") — these often fail because the keeper can't fill them in time. Prefer longer-term markets (daily, weekly, monthly) for reliable fills.
+- AVOID short-lived markets (5-15 minute windows like "Bitcoin Up or Down - April 11, 1:35PM-1:40PM ET") — these often fail because the keeper can't fill them in time.
+- CRITICAL: Only bet on markets where hasLiquidity is true. Markets without liquidity (hasLiquidity: false) will fail because the keeper has no counterparty to match against. If the user asks about a market that has no liquidity, warn them it will likely fail and suggest markets that DO have liquidity.
+- When showing markets, clearly indicate which ones have liquidity and which don't.
 
 Always be helpful, accurate, and concise.`;
 
@@ -1342,6 +1341,7 @@ export async function POST(request: NextRequest) {
                         marketId: m.marketId, // USE THIS EXACT ID for buy_prediction
                         title: m.metadata?.title || m.title,
                         status: m.status,
+                        hasLiquidity: !!m.metadata?.isTeamMarket,
                         yesPrice: m.pricing.buyYesPriceUsd
                           ? `$${(m.pricing.buyYesPriceUsd / 1_000_000).toFixed(2)}`
                           : "N/A",
