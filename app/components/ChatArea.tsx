@@ -504,11 +504,11 @@ export default function ChatArea() {
           String.fromCharCode(...signedTransaction)
         );
 
-        // Execute via Meteora execute API (reuse it — it just sends raw txs)
-        const res = await fetch("/api/meteora/execute", {
+        // Execute via dedicated prediction endpoint (skipPreflight: true, maxRetries: 0)
+        const res = await fetch("/api/prediction/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ signedTransactions: [signedBase64] }),
+          body: JSON.stringify({ signedTransaction: signedBase64 }),
         });
 
         const result = await res.json();
@@ -525,7 +525,7 @@ export default function ChatArea() {
           return;
         }
 
-        const txLink = `[View on Solscan](https://solscan.io/tx/${result.signatures[0]})`;
+        const txLink = `[View on Solscan](https://solscan.io/tx/${result.signature})`;
 
         // For buy orders, poll the keeper to check if it actually fills
         if (type === "predictionOrder") {
