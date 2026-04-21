@@ -97,8 +97,7 @@ When helping with NFT trading on Magic Eden:
 - Floor prices and volume from stats are in lamports (already converted to SOL in results)
 - Listing prices are in SOL
 - AVOID short-lived markets (5-15 minute windows like "Bitcoin Up or Down - April 11, 1:35PM-1:40PM ET") — these often fail because the keeper can't fill them in time.
-- CRITICAL: Only bet on markets where hasLiquidity is true. Markets without liquidity (hasLiquidity: false) will fail because the keeper has no counterparty to match against. If the user asks about a market that has no liquidity, warn them it will likely fail and suggest markets that DO have liquidity.
-- When showing markets, clearly indicate which ones have liquidity and which don't.
+- IMPORTANT: The minimum bet size is $5. Orders under $5 will not be filled by the keeper. If the user tries to bet less than $5, tell them the minimum is $5.
 
 Always be helpful, accurate, and concise.`;
 
@@ -401,7 +400,7 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
     function: {
       name: "buy_prediction",
       description:
-        "Places a buy order on a prediction market. Buys YES or NO contracts on an event outcome. Returns a transaction for the user to sign. Users need USDC to trade. Amount is in USD (e.g. 2.0 = $2). Minimum $1. IMPORTANT: You must use the exact marketId from search results (e.g. 'POLY-1928733-0'), NOT the event title or number.",
+        "Places a buy order on a prediction market. Buys YES or NO contracts on an event outcome. Returns a transaction for the user to sign. Users need USDC to trade. Amount is in USD (e.g. 5.0 = $5). Minimum $5. IMPORTANT: You must use the exact marketId from search results (e.g. 'POLY-1928733-0'), NOT the event title or number.",
       parameters: {
         type: "object",
         properties: {
@@ -416,7 +415,7 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
           },
           amountUsd: {
             type: "number",
-            description: "Amount to spend in USD (e.g. 2.0 for $2.00). Minimum $1.00.",
+            description: "Amount to spend in USD (e.g. 5.0 for $5.00). Minimum $5.00.",
           },
         },
         required: ["marketId", "side", "amountUsd"],
@@ -1341,7 +1340,6 @@ export async function POST(request: NextRequest) {
                         marketId: m.marketId, // USE THIS EXACT ID for buy_prediction
                         title: m.title || m.metadata?.title,
                         status: m.status,
-                        hasLiquidity: !!(m as unknown as Record<string, unknown>).isTeamMarket,
                         yesPrice: m.pricing.buyYesPriceUsd
                           ? `$${(m.pricing.buyYesPriceUsd / 1_000_000).toFixed(2)}`
                           : "N/A",
@@ -1378,8 +1376,8 @@ export async function POST(request: NextRequest) {
               const { marketId, side, amountUsd } = args;
 
               try {
-                if (amountUsd < 1) {
-                  result = { error: "Minimum bet amount is $1.00" };
+                if (amountUsd < 5) {
+                  result = { error: "Minimum bet amount is $5.00" };
                   break;
                 }
 
